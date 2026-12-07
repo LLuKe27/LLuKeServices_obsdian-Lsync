@@ -1,0 +1,69 @@
+/* Manual GitHub Vault Sync — plugin styles. */
+
+.manual-github-vault-sync-status {
+  cursor: pointer;
+}
+.manual-github-vault-sync-status.is-error {
+  color: var(--text-error);
+}
+.manual-github-vault-sync-status.is-conflict {
+  color: var(--text-warning);
+}
+
+.manual-github-vault-sync-ribbon.is-syncing svg {
+  animation: manual-github-vault-sync-spin 1s linear infinite;
+}
+.manual-github-vault-sync-ribbon.is-error {
+  color: var(--text-error);
+}
+.manual-github-vault-sync-ribbon.is-conflict {
+  color: var(--text-warning);
+}
+
+@keyframes manual-github-vault-sync-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Conflict modal */
+.manual-github-vault-sync-diff {
+  margin: 8px 0;
+  font-family: var(--font-monospace);
+  font-size: var(--font-smaller);
+}
+.manual-github-vault-sync-removed {
+  color: var(--text-error);
+}
+.manual-github-vault-sync-added {
+  color: var(--text-success);
+}
+.manual-github-vault-sync-conflict-columns {
+  display: flex;
+  gap: 12px;
+  margin: 12px 0;
+}
+.manual-github-vault-sync-conflict-column {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.manual-github-vault-sync-conflict-column pre {
+  max-height: 40vh;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.manual-github-vault-sync-conflict-buttons {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.manual-github-vault-sync-conflict-label {
+  font-weight: var(--font-semibold);
+  margin-bottom: 4px;
+}
+
+.manual-github-vault-sync-blocked-paths {
+  max-height: 30vh;
+  overflow: auto;
+  font-family: var(--font-monospace);
+}

@@ -1,0 +1,24 @@
+{
+  "name": "manual-github-vault-sync",
+  "version": "1.0.0",
+  "description": "Sincronização manual, segura e determinística do cofre Obsidian com um repositório privado no GitHub (Desktop e Mobile).",
+  "author": "LLuKe",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "node esbuild.config.mjs production",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "audit:bundle": "node scripts/audit-bundle.mjs",
+    "package:dist": "node scripts/package-dist.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.24.2",
+    "obsidian": "^1.8.7",
+    "tslib": "^2.8.1",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  }
+}

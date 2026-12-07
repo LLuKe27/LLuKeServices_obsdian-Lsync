@@ -1,0 +1,9 @@
+dist/
+node_modules/
+main.js
+.env
+*.log
+.superpowers/
+/data.json
+sync-state.json
+sync-state.corrupt.json

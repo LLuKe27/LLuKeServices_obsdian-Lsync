@@ -1,0 +1,10 @@
+{
+  "id": "manual-github-vault-sync",
+  "name": "Manual GitHub Vault Sync",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "Sincronização manual, segura e determinística do cofre Obsidian com um repositório privado no GitHub (Desktop e Mobile).",
+  "author": "LLuKe",
+  "authorUrl": "https://github.com/LLuKe27",
+  "isDesktopOnly": false
+}
