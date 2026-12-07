@@ -27,10 +27,23 @@
 }
 
 /* Conflict modal */
-.manual-github-vault-sync-diff {
-  margin: 8px 0;
+.manual-github-vault-sync-conflict-path {
   font-family: var(--font-monospace);
   font-size: var(--font-smaller);
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+.manual-github-vault-sync-diff {
+  margin: 8px 0;
+  padding: 8px;
+  max-height: 30vh;
+  overflow: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background-color: var(--background-secondary);
+  font-family: var(--font-monospace);
+  font-size: var(--font-smaller);
+  white-space: pre-wrap;
 }
 .manual-github-vault-sync-removed {
   color: var(--text-error);
@@ -62,8 +75,60 @@
   margin-bottom: 4px;
 }
 
+/* Status modal */
+.manual-github-vault-sync-status-modal h2 {
+  margin-top: 0;
+}
+.manual-github-vault-sync-status-section {
+  margin: 12px 0;
+}
+.manual-github-vault-sync-status-section h3 {
+  margin-bottom: 6px;
+}
+.manual-github-vault-sync-status-section ul {
+  margin: 4px 0 0;
+  padding-left: 20px;
+  font-family: var(--font-monospace);
+  font-size: var(--font-smaller);
+  max-height: 25vh;
+  overflow: auto;
+}
+.manual-github-vault-sync-status-empty {
+  color: var(--text-success);
+  font-weight: var(--font-medium);
+}
+.manual-github-vault-sync-status-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
 .manual-github-vault-sync-blocked-paths {
   max-height: 30vh;
   overflow: auto;
   font-family: var(--font-monospace);
+}
+
+/* Settings connection diagnostic box */
+.manual-github-vault-sync-connection-result {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+  font-size: var(--font-smaller);
+}
+.manual-github-vault-sync-connection-result:empty {
+  display: none;
+}
+.manual-github-vault-sync-connection-result.is-ok {
+  border-color: var(--text-success);
+  color: var(--text-normal);
+}
+.manual-github-vault-sync-connection-result.is-error {
+  border-color: var(--text-error);
+  color: var(--text-error);
+}
+.manual-github-vault-sync-connection-result ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
 }
