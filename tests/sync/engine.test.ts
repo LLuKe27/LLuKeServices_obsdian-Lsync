@@ -96,6 +96,30 @@ describe("SyncEngine", () => {
       }
 
       expect(github.totalCalls()).toBe(0);
+
+      const spaceTokenStatuses: SyncStatus[] = [];
+      let spaceTokenErr: unknown;
+      try {
+        await engine.pull(makeConfig({ githubToken: " " }), {
+          includeConfigDir: false,
+          excludePatterns: [],
+          onStatusChange: (s, detail) => {
+            spaceTokenStatuses.push(s);
+            if (s === "error") {
+              expect(detail).toBe(
+                "Configuração incompleta: preencha Fine-grained PAT antes de sincronizar.",
+              );
+            }
+          },
+        });
+      } catch (err) {
+        spaceTokenErr = err;
+      }
+      expect(spaceTokenStatuses).toEqual(["error"]);
+      expect((spaceTokenErr as Error).message).toBe(
+        "Configuração incompleta: preencha Fine-grained PAT antes de sincronizar.",
+      );
+      expect((spaceTokenErr as Error).message).not.toContain("[REDACTED]");
     });
 
     it("sanitizes raw and URL-encoded PAT occurrences in propagated errors and status details", async () => {
@@ -826,6 +850,111 @@ describe("SyncEngine", () => {
       expect(state.lastSyncedCommitSha).toBe(c1.commitSha);
       expect(state.files["Identical.md"]?.gitBlobSha).toBe(c1.blobShas["Identical.md"]);
     });
+
+    it("preserves already-synced Note.md and its state entry with a warning when remote introduces case-colliding note.md", async () => {
+      const vault = new MemoryVault({ initialFiles: { "Note.md": "synced body" } });
+      const github = new FakeGitHub();
+      const c1 = await github.seedCommit("main", { "Note.md": "synced body" });
+
+      const meta = vault.listVaultFiles().find((f) => f.path === "Note.md")!;
+      const stateStore = new StateStore(vault);
+      const originalEntry = {
+        sha256: await sha256Hex(encodeUtf8("synced body")),
+        gitBlobSha: c1.blobShas["Note.md"],
+        mtime: meta.mtime,
+        size: meta.size,
+      };
+      await stateStore.save({
+        lastSyncedCommitSha: c1.commitSha,
+        lastSyncTimestamp: "2026-12-07T00:00:00.000Z",
+        files: {
+          "Note.md": originalEntry,
+        },
+      });
+
+      const c2 = await github.seedCommit("main", {
+        "Note.md": "synced body",
+        "note.md": "colliding sibling",
+      });
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const result = await engine.pull(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+
+      expect(result.status).toBe("pulled");
+      expect(result.commitSha).toBe(c2.commitSha);
+      expect(result.deleted).toBe(0);
+      expect(result.skippedUnsafe.map((u) => u.path)).toEqual(["Note.md", "note.md"]);
+      expect(result.warnings.some((w) => w.includes("Note.md"))).toBe(true);
+      expect(vault.getText("Note.md")).toBe("synced body");
+      expect(vault.hasFile("note.md")).toBe(false);
+
+      const nextState = (await stateStore.load()).state;
+      expect(nextState.files["Note.md"]).toEqual(originalEntry);
+    });
+
+    it("deletes remote-deleted paths before writing remote-created paths on remote case-only rename", async () => {
+      const vault = new MemoryVault({ initialFiles: { "note.md": "hello" } });
+      const github = new FakeGitHub();
+      const c1 = await github.seedCommit("main", { "note.md": "hello" });
+
+      const meta = vault.listVaultFiles().find((f) => f.path === "note.md")!;
+      const stateStore = new StateStore(vault);
+      await stateStore.save({
+        lastSyncedCommitSha: c1.commitSha,
+        lastSyncTimestamp: "2026-12-07T00:00:00.000Z",
+        files: {
+          "note.md": {
+            sha256: await sha256Hex(encodeUtf8("hello")),
+            gitBlobSha: c1.blobShas["note.md"],
+            mtime: meta.mtime,
+            size: meta.size,
+          },
+        },
+      });
+
+      await github.seedCommit("main", { "Note.md": "hello renamed" });
+
+      const ops: string[] = [];
+      const origDelete = vault.deleteFile.bind(vault);
+      const origWriteBinary = vault.writeBinary.bind(vault);
+      vault.deleteFile = async (path: string) => {
+        ops.push(`delete:${path}`);
+        return origDelete(path);
+      };
+      vault.writeBinary = async (path: string, data: ArrayBuffer) => {
+        ops.push(`write:${path}`);
+        return origWriteBinary(path, data);
+      };
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const result = await engine.pull(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+
+      expect(result.deleted).toBe(1);
+      expect(result.downloaded).toBe(1);
+      expect(ops).toEqual(["delete:note.md", "write:Note.md"]);
+      expect(vault.hasFile("note.md")).toBe(false);
+      expect(vault.getText("Note.md")).toBe("hello renamed");
+    });
   });
 
   describe("push", () => {
@@ -1167,6 +1296,60 @@ describe("SyncEngine", () => {
 
       expect(github.callCounts.updateBranchRef).toBe(1);
       expect((await stateStore.load()).state).toEqual(initialState);
+    });
+
+    it("does not emit sha: null deletion for already-synced Note.md when local case-colliding note.md triggers skippedUnsafe", async () => {
+      const vault = new MemoryVault({
+        initialFiles: {
+          "Note.md": "synced content",
+          "note.md": "local case collision",
+          "Other.md": "new valid note",
+        },
+      });
+      const github = new FakeGitHub();
+      const c1 = await github.seedCommit("main", { "Note.md": "synced content" });
+
+      const noteMeta = vault.listVaultFiles().find((f) => f.path === "Note.md")!;
+      const noteStateEntry = {
+        sha256: await sha256Hex(encodeUtf8("synced content")),
+        gitBlobSha: c1.blobShas["Note.md"],
+        mtime: noteMeta.mtime,
+        size: noteMeta.size,
+      };
+      const stateStore = new StateStore(vault);
+      await stateStore.save({
+        lastSyncedCommitSha: c1.commitSha,
+        lastSyncTimestamp: "2026-12-07T00:00:00.000Z",
+        files: {
+          "Note.md": noteStateEntry,
+        },
+      });
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const result = await engine.push(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+
+      expect(result.status).toBe("pushed");
+      expect(result.uploaded).toBe(1);
+      expect(result.deleted).toBe(0);
+      expect(result.skippedUnsafe.map((u) => u.path)).toEqual(["Note.md", "note.md"]);
+
+      const treeCall = github.createdTreeEntries[0];
+      expect(treeCall.entries.some((e) => e.sha === null)).toBe(false);
+      expect(github.getHeadFiles("main").has("Note.md")).toBe(true);
+      expect(github.getHeadFiles("main").has("Other.md")).toBe(true);
+
+      const updatedState = (await stateStore.load()).state;
+      expect(updatedState.files["Note.md"]).toEqual(noteStateEntry);
     });
   });
 });

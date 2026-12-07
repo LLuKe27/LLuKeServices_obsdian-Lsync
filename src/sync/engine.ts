@@ -100,8 +100,11 @@ function sanitizeMessageWithBothTokens(
   rawToken: string,
   trimmedToken: string,
 ): string {
+  if (!trimmedToken) {
+    return message;
+  }
   let result = sanitizeErrorMessage(message, rawToken);
-  if (trimmedToken && trimmedToken !== rawToken) {
+  if (trimmedToken !== rawToken) {
     result = sanitizeErrorMessage(result, trimmedToken);
   }
   return result;
@@ -347,6 +350,7 @@ export class SyncEngine {
         previousState: state,
       });
       const skippedUnsafe = mergeUnsafePaths(remoteUnsafe, localScan.skippedUnsafe);
+      const unsafePathSet = new Set(skippedUnsafe.map((item) => item.path));
 
       const diffEntries = await computeThreeWayDiff(
         localScan.files,
@@ -356,10 +360,15 @@ export class SyncEngine {
       );
 
       // Download all required blobs into memory before touching local files or sync-state.json.
-      const downloadedBlobs = await this.downloadRequiredBlobs(validConfig, diffEntries);
+      const downloadedBlobs = await this.downloadRequiredBlobs(
+        validConfig,
+        diffEntries,
+        unsafePathSet,
+      );
       const conflictResolution = await this.prepareConflictDecisions(
         diffEntries,
         downloadedBlobs,
+        unsafePathSet,
         opts.onStatusChange,
       );
 
@@ -368,6 +377,7 @@ export class SyncEngine {
         downloadedBlobs,
         conflictResolution,
         state.files,
+        unsafePathSet,
         opts.includeConfigDir,
         warnings,
       );
@@ -421,11 +431,13 @@ export class SyncEngine {
         previousState: state,
       });
       const status = computeLocalStatus(localFiles, state, skippedUnsafe);
+      const unsafePathSet = new Set(skippedUnsafe.map((item) => item.path));
+      const deleted = status.deleted.filter((path) => !unsafePathSet.has(path));
 
       if (
         status.created.length === 0 &&
         status.modified.length === 0 &&
-        status.deleted.length === 0
+        deleted.length === 0
       ) {
         opts.onStatusChange?.("idle");
         return {
@@ -461,7 +473,7 @@ export class SyncEngine {
           validConfig,
           head.commitSha,
           toUpload,
-          status.deleted,
+          deleted,
           localFiles,
           commitMessage,
         );
@@ -470,7 +482,7 @@ export class SyncEngine {
       }
 
       const nextFiles = cloneFilesRecord(state.files);
-      for (const deletedPath of status.deleted) {
+      for (const deletedPath of deleted) {
         delete nextFiles[deletedPath];
       }
       for (const record of uploadedRecords) {
@@ -493,7 +505,7 @@ export class SyncEngine {
         status: "pushed",
         commitSha: finalCommitSha,
         uploaded: uploadedRecords.length,
-        deleted: status.deleted.length,
+        deleted: deleted.length,
         bootstrappedEmptyRepo,
         skippedUnsafe,
       };
@@ -507,9 +519,13 @@ export class SyncEngine {
   private async downloadRequiredBlobs(
     config: GitHubConfig,
     diffEntries: DiffEntry[],
+    unsafePathSet: ReadonlySet<string>,
   ): Promise<Map<string, ArrayBuffer>> {
     const targets: Array<{ path: string; blobSha: string }> = [];
     for (const entry of diffEntries) {
+      if (unsafePathSet.has(entry.path)) {
+        continue;
+      }
       if (
         entry.remoteBlobSha !== undefined &&
         (entry.kind === "remote-created" ||
@@ -535,13 +551,14 @@ export class SyncEngine {
   private async prepareConflictDecisions(
     diffEntries: DiffEntry[],
     downloadedBlobs: Map<string, ArrayBuffer>,
+    unsafePathSet: ReadonlySet<string>,
     onStatusChange?: (status: SyncStatus, detail?: string) => void,
   ): Promise<ResolvedConflictInputs> {
     const binaryConflicts = new Set<string>();
     const textChoices = new Map<string, ConflictResolutionChoice>();
 
     for (const entry of diffEntries) {
-      if (entry.kind !== "conflict" || entry.remoteBlobSha === undefined) {
+      if (entry.kind !== "conflict" || entry.remoteBlobSha === undefined || unsafePathSet.has(entry.path)) {
         continue;
       }
 
@@ -576,6 +593,7 @@ export class SyncEngine {
     downloadedBlobs: Map<string, ArrayBuffer>,
     conflictResolution: ResolvedConflictInputs,
     previousFiles: Record<string, FileStateEntry>,
+    unsafePathSet: ReadonlySet<string>,
     includeConfigDir: boolean,
     warnings: string[],
   ): Promise<{
@@ -592,8 +610,43 @@ export class SyncEngine {
     let conflictsResolved = 0;
     let conflictCopiesCreated = 0;
 
+    // Delete remote-deleted files BEFORE writing remote-created/modified files so case-only renames
+    // (e.g. note.md -> Note.md) remove the old casing first on case-insensitive filesystems.
+    for (const entry of diffEntries) {
+      if (entry.kind !== "remote-deleted") {
+        continue;
+      }
+      if (unsafePathSet.has(entry.path)) {
+        warnings.push(
+          `Arquivo "${entry.path}" ignorado por segurança de caminho e mantido localmente.`,
+        );
+        continue;
+      }
+      const expectedSha = entry.state?.sha256;
+      if (expectedSha && (await this.vault.exists(entry.path))) {
+        const currentBytes = await this.vault.readBinary(entry.path);
+        const currentSha = await sha256Hex(currentBytes);
+        if (currentSha !== expectedSha) {
+          delete nextFiles[entry.path];
+          warnings.push(
+            `Arquivo "${entry.path}" foi modificado localmente antes da exclusão remota; versão local mantida.`,
+          );
+          continue;
+        }
+        await this.vault.deleteFile(entry.path);
+        deleted++;
+      }
+      delete nextFiles[entry.path];
+    }
+
     for (const entry of diffEntries) {
       switch (entry.kind) {
+        case "remote-deleted":
+        case "local-created":
+        case "local-modified":
+        case "local-deleted":
+          break;
+
         case "unchanged": {
           if (entry.local && entry.remoteBlobSha) {
             setFileEntry(nextFiles, entry.path, {
@@ -602,7 +655,7 @@ export class SyncEngine {
               mtime: entry.local.mtime,
               size: entry.local.size,
             });
-          } else if (!entry.local && !entry.remoteBlobSha) {
+          } else if (!entry.local && !entry.remoteBlobSha && !unsafePathSet.has(entry.path)) {
             delete nextFiles[entry.path];
           }
           break;
@@ -624,26 +677,13 @@ export class SyncEngine {
           break;
         }
 
-        case "remote-deleted": {
-          const expectedSha = entry.state?.sha256;
-          if (expectedSha && (await this.vault.exists(entry.path))) {
-            const currentBytes = await this.vault.readBinary(entry.path);
-            const currentSha = await sha256Hex(currentBytes);
-            if (currentSha !== expectedSha) {
-              delete nextFiles[entry.path];
-              warnings.push(
-                `Arquivo "${entry.path}" foi modificado localmente antes da exclusão remota; versão local mantida.`,
-              );
-              break;
-            }
-            await this.vault.deleteFile(entry.path);
-            deleted++;
-          }
-          delete nextFiles[entry.path];
-          break;
-        }
-
         case "conflict": {
+          if (unsafePathSet.has(entry.path)) {
+            warnings.push(
+              `Arquivo "${entry.path}" ignorado por segurança de caminho e mantido localmente.`,
+            );
+            break;
+          }
           if (entry.remoteBlobSha === undefined) {
             delete nextFiles[entry.path];
             warnings.push(
@@ -693,11 +733,6 @@ export class SyncEngine {
           conflictsResolved++;
           break;
         }
-
-        case "local-created":
-        case "local-modified":
-        case "local-deleted":
-          break;
       }
     }
 
