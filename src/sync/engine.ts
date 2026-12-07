@@ -605,6 +605,13 @@ export class SyncEngine {
   }> {
     const nextFiles = cloneFilesRecord(previousFiles);
     const writtenRemoteRecords: WrittenRemoteRecord[] = [];
+    const warnedUnsafePaths = new Set<string>();
+    const pushUnsafeWarning = (path: string): void => {
+      if (!warnedUnsafePaths.has(path)) {
+        warnedUnsafePaths.add(path);
+        warnings.push(`Arquivo "${path}" ignorado por segurança de caminho e mantido localmente.`);
+      }
+    };
     let downloaded = 0;
     let deleted = 0;
     let conflictsResolved = 0;
@@ -617,9 +624,7 @@ export class SyncEngine {
         continue;
       }
       if (unsafePathSet.has(entry.path)) {
-        warnings.push(
-          `Arquivo "${entry.path}" ignorado por segurança de caminho e mantido localmente.`,
-        );
+        pushUnsafeWarning(entry.path);
         continue;
       }
       const expectedSha = entry.state?.sha256;
@@ -663,6 +668,10 @@ export class SyncEngine {
 
         case "remote-created":
         case "remote-modified": {
+          if (unsafePathSet.has(entry.path)) {
+            pushUnsafeWarning(entry.path);
+            break;
+          }
           const bytes = downloadedBlobs.get(entry.path);
           if (!bytes || entry.remoteBlobSha === undefined) {
             throw new Error(`Dados remotos ausentes para "${entry.path}".`);
@@ -679,9 +688,7 @@ export class SyncEngine {
 
         case "conflict": {
           if (unsafePathSet.has(entry.path)) {
-            warnings.push(
-              `Arquivo "${entry.path}" ignorado por segurança de caminho e mantido localmente.`,
-            );
+            pushUnsafeWarning(entry.path);
             break;
           }
           if (entry.remoteBlobSha === undefined) {

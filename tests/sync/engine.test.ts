@@ -955,6 +955,46 @@ describe("SyncEngine", () => {
       expect(vault.hasFile("note.md")).toBe(false);
       expect(vault.getText("Note.md")).toBe("hello renamed");
     });
+
+    it("skips remote-created Note.md with a warning instead of throwing when local vault has untracked case-colliding Note.md and note.md", async () => {
+      const vault = new MemoryVault({
+        initialFiles: {
+          "Note.md": "local upper",
+          "note.md": "local lower",
+        },
+      });
+      const github = new FakeGitHub();
+      const c1 = await github.seedCommit("main", {
+        "Note.md": "remote content",
+        "Clean.md": "clean remote",
+      });
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const result = await engine.pull(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+
+      expect(result.status).toBe("pulled");
+      expect(result.commitSha).toBe(c1.commitSha);
+      expect(result.downloaded).toBe(1);
+      expect(result.skippedUnsafe.map((u) => u.path)).toEqual(["Note.md", "note.md"]);
+      expect(result.warnings.some((w) => w.includes("Note.md"))).toBe(true);
+      expect(vault.getText("Note.md")).toBe("local upper");
+      expect(vault.getText("note.md")).toBe("local lower");
+      expect(vault.getText("Clean.md")).toBe("clean remote");
+
+      const state = (await new StateStore(vault).load()).state;
+      expect(state.files["Note.md"]).toBeUndefined();
+      expect(state.files["Clean.md"]?.gitBlobSha).toBe(c1.blobShas["Clean.md"]);
+    });
   });
 
   describe("push", () => {
