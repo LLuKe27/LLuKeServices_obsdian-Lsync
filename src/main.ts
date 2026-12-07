@@ -6,6 +6,7 @@ import {
   type ConnectionTestResult,
   DEFAULT_SETTINGS,
   type GitHubConfig,
+  type LocalStatusSummary,
   type PluginSettings,
   type PullResult,
   type PushResult,
@@ -227,12 +228,10 @@ export default class ManualGitHubVaultSyncPlugin extends Plugin {
   }
 
   async runPull(): Promise<PullResult | null> {
-    if (this.isSyncing) {
-      new Notice("Sincronização já em andamento. Aguarde a conclusão.");
+    if (!this.acquireSyncLock()) {
       return null;
     }
 
-    this.isSyncing = true;
     try {
       const result = await this.engine.pull(this.getGitHubConfig(), {
         includeConfigDir: this.settings.includeConfigDir,
@@ -250,12 +249,10 @@ export default class ManualGitHubVaultSyncPlugin extends Plugin {
   }
 
   async runPush(): Promise<PushResult | null> {
-    if (this.isSyncing) {
-      new Notice("Sincronização já em andamento. Aguarde a conclusão.");
+    if (!this.acquireSyncLock()) {
       return null;
     }
 
-    this.isSyncing = true;
     try {
       const result = await this.engine.push(this.getGitHubConfig(), {
         includeConfigDir: this.settings.includeConfigDir,
@@ -273,14 +270,24 @@ export default class ManualGitHubVaultSyncPlugin extends Plugin {
   }
 
   async showLocalStatus(): Promise<void> {
+    if (!this.acquireSyncLock()) {
+      return;
+    }
+
+    let summary: LocalStatusSummary | null = null;
     try {
-      const summary = await this.engine.getLocalStatus({
+      summary = await this.engine.getLocalStatus({
         includeConfigDir: this.settings.includeConfigDir,
         excludePatterns: this.settings.excludePatterns,
       });
-      new LocalStatusModal(this.app, summary).open();
     } catch (err) {
       this.handleSyncError(err);
+    } finally {
+      this.isSyncing = false;
+    }
+
+    if (summary) {
+      new LocalStatusModal(this.app, summary).open();
     }
   }
 
@@ -339,6 +346,15 @@ export default class ManualGitHubVaultSyncPlugin extends Plugin {
     }
   }
 
+  private acquireSyncLock(): boolean {
+    if (this.isSyncing) {
+      new Notice("Sincronização já em andamento. Aguarde a conclusão.");
+      return false;
+    }
+    this.isSyncing = true;
+    return true;
+  }
+
   private getGitHubConfig(): GitHubConfig {
     return {
       repoOwner: this.settings.repoOwner,
@@ -389,6 +405,19 @@ export default class ManualGitHubVaultSyncPlugin extends Plugin {
 
     for (const warning of result.warnings) {
       new Notice(this.sanitizeWithCurrentToken(warning));
+    }
+
+    const unwarnedPaths = new Set<string>();
+    for (const item of result.skippedUnsafe) {
+      const alreadyWarned = result.warnings.some(
+        (warning) => warning.includes(`"${item.path}"`) || warning.split(/\s+/).includes(item.path),
+      );
+      if (!alreadyWarned) {
+        unwarnedPaths.add(item.path);
+      }
+    }
+    if (unwarnedPaths.size > 0) {
+      new Notice(`${unwarnedPaths.size} arquivo(s) ignorado(s) por segurança de caminho.`);
     }
   }
 

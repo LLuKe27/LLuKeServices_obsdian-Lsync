@@ -605,4 +605,220 @@ describe("ManualGitHubVaultSyncPlugin", () => {
     expect(okResult.headCommitSha).toBe("deadbeef1234567890");
     expect((plugin as unknown as MockPlugin).__statusBarItems[0].textContent).toBe("✓ Atualizado");
   });
+
+  it("guards showLocalStatus with isSyncing, releases lock right after getLocalStatus, and releases lock on rejection", async () => {
+    const { app } = createMockApp();
+    const plugin = new ManualGitHubVaultSyncPlugin(app, createManifest());
+    (plugin as unknown as MockPlugin).__data = {
+      repoOwner: "octocat",
+      repoName: "obsidian-vault",
+      branch: "main",
+      githubToken: "github_pat_lock_test",
+      includeConfigDir: false,
+      excludePatterns: [],
+    };
+    await plugin.onload();
+
+    let rejectPull!: (err: Error) => void;
+    let markPullStarted!: () => void;
+    const pullStarted = new Promise<void>((resolve) => {
+      markPullStarted = resolve;
+    });
+    __setRequestUrlHandler(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPull = reject;
+          markPullStarted();
+        }),
+    );
+
+    const pullPromise = plugin.runPull();
+    await pullStarted;
+
+    // 1. showLocalStatus must be blocked while runPull is active.
+    await plugin.showLocalStatus();
+    expect(Modal.__openedModals).toHaveLength(0);
+    expect(__notices).toContain("Sincronização já em andamento. Aguarde a conclusão.");
+
+    rejectPull(new Error("abort pull"));
+    await pullPromise;
+
+    // 2. While getLocalStatus is pending, overlapping runPush is blocked; once getLocalStatus
+    // finishes (with LocalStatusModal still open), isSyncing is already released.
+    const engine = (plugin as unknown as {
+      engine: { getLocalStatus: (opts: unknown) => Promise<LocalStatusSummary> };
+    }).engine;
+    let resolveStatus!: (summary: LocalStatusSummary) => void;
+    const statusSpy = vi.spyOn(engine, "getLocalStatus").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStatus = resolve;
+        }),
+    );
+
+    const statusPromise = plugin.showLocalStatus();
+    expect(await plugin.runPush()).toBeNull();
+    expect(statusSpy).toHaveBeenCalledTimes(1);
+
+    resolveStatus({
+      created: ["Notas/Nova.md"],
+      modified: [],
+      deleted: [],
+      unchangedCount: 0,
+      skippedUnsafe: [],
+    });
+    await statusPromise;
+
+    expect(Modal.__openedModals).toHaveLength(1);
+
+    __setRequestUrlHandler(async (params) => {
+      if (params.url.endsWith("/git/ref/heads/main")) {
+        return {
+          status: 409,
+          headers: {},
+          arrayBuffer: new ArrayBuffer(0),
+          text: '{"message":"Git Repository is empty."}',
+          json: { message: "Git Repository is empty." },
+        };
+      }
+      throw new Error(`Unexpected URL: ${params.url}`);
+    });
+    // Lock must already be released even though LocalStatusModal was never closed.
+    const pushWhileModalOpen = await plugin.runPush();
+    expect(pushWhileModalOpen?.status).toBe("no-changes");
+
+    // 3. When getLocalStatus rejects, LocalStatusModal must not open and lock must be released.
+    vi.spyOn(engine, "getLocalStatus").mockRejectedValueOnce(
+      new Error("falha local github_pat_lock_test"),
+    );
+    await plugin.showLocalStatus();
+    expect(Modal.__openedModals).toHaveLength(1);
+    expect(__notices.join("\n")).toContain("[REDACTED]");
+    expect(__notices.join("\n")).not.toContain("github_pat_lock_test");
+
+    const pushAfterError = await plugin.runPush();
+    expect(pushAfterError?.status).toBe("no-changes");
+  });
+
+  it("surfaces Pull skippedUnsafe notice only for unsafe paths not already listed in warnings", async () => {
+    const { app } = createMockApp();
+    const plugin = new ManualGitHubVaultSyncPlugin(app, createManifest());
+    (plugin as unknown as MockPlugin).__data = {
+      repoOwner: "octocat",
+      repoName: "obsidian-vault",
+      branch: "main",
+      githubToken: "github_pat_pull_unsafe",
+      includeConfigDir: false,
+      excludePatterns: [],
+    };
+    await plugin.onload();
+
+    const engine = (plugin as unknown as {
+      engine: { pull: (cfg: unknown, opts: unknown) => Promise<unknown> };
+    }).engine;
+
+    // Case 1: unwarned skippedUnsafe path must produce a Notice.
+    vi.spyOn(engine, "pull").mockResolvedValueOnce({
+      status: "pulled",
+      commitSha: "1111111",
+      downloaded: 1,
+      deleted: 0,
+      conflictsResolved: 0,
+      conflictCopiesCreated: 0,
+      skippedUnsafe: [
+        { path: "local<bad>.md", kind: "windows-invalid", detail: 'illegal character in "local<bad>.md"' },
+      ],
+      warnings: [],
+    });
+
+    await plugin.runPull();
+    expect(__notices).toContain("1 arquivo(s) ignorado(s) por segurança de caminho.");
+
+    // Case 2: skippedUnsafe path already mentioned in warnings must not produce a duplicate summary Notice.
+    __notices.length = 0;
+    vi.spyOn(engine, "pull").mockResolvedValueOnce({
+      status: "pulled",
+      commitSha: "2222222",
+      downloaded: 0,
+      deleted: 0,
+      conflictsResolved: 0,
+      conflictCopiesCreated: 0,
+      skippedUnsafe: [
+        { path: "remote<bad>.md", kind: "windows-invalid", detail: 'illegal character in "remote<bad>.md"' },
+      ],
+      warnings: ['Arquivo "remote<bad>.md" ignorado por segurança de caminho e mantido localmente.'],
+    });
+
+    await plugin.runPull();
+    expect(__notices).toContain(
+      'Arquivo "remote<bad>.md" ignorado por segurança de caminho e mantido localmente.',
+    );
+    expect(__notices.some((n) => n.includes("ignorado(s) por segurança de caminho"))).toBe(false);
+  });
+
+  it("settings tab omits misleading repo/branch details on status 0 or non-200 and sanitizes trimmed PAT", async () => {
+    const { app } = createMockApp();
+    const plugin = new ManualGitHubVaultSyncPlugin(app, createManifest());
+    (plugin as unknown as MockPlugin).__data = {
+      repoOwner: "",
+      repoName: "",
+      branch: "main",
+      githubToken: "  github_pat_trimmed_secret  ",
+      includeConfigDir: false,
+      excludePatterns: [],
+    };
+    await plugin.onload();
+
+    const tab = (plugin as unknown as MockPlugin).__settingTabs[0] as unknown as ManualGitHubSyncSettingTab;
+
+    // Status 0 (missing fields)
+    vi.spyOn(plugin, "testConnection").mockResolvedValueOnce({
+      ok: false,
+      status: 0,
+      repoFullName: "/",
+      canPush: false,
+      branchExists: false,
+      isEmptyRepo: false,
+      headCommitSha: null,
+      message: "Preencha GitHub Owner antes de testar.",
+    });
+    tab.display();
+    let testBtn = Setting.__instances
+      .flatMap((s) => s.buttonComponents)
+      .find((b) => b.buttonEl.textContent === "Testar Conexão & Permissões")!;
+    await testBtn.click();
+
+    let resultBox = (tab.containerEl as unknown as MockElement).find(
+      ".manual-github-vault-sync-connection-result",
+    )!;
+    expect(resultBox.textContent).toContain("Preencha GitHub Owner");
+    expect(resultBox.textContent).not.toContain("HTTP 0");
+    expect(resultBox.textContent).not.toContain("Repositório:");
+    expect(resultBox.textContent).not.toContain("Branch:");
+
+    // Status 404 (not found)
+    vi.spyOn(plugin, "testConnection").mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      repoFullName: "octocat/missing",
+      canPush: false,
+      branchExists: false,
+      isEmptyRepo: false,
+      headCommitSha: null,
+      message: 'Repositório "octocat/missing" não encontrado (404).',
+    });
+    await testBtn.click();
+    expect(resultBox.textContent).toContain("Repositório: octocat/missing (HTTP 404)");
+    expect(resultBox.textContent).not.toContain("Branch:");
+    expect(resultBox.textContent).not.toContain("Permissão de escrita");
+
+    // Rejected error containing trimmed token
+    vi.spyOn(plugin, "testConnection").mockRejectedValueOnce(
+      new Error("Erro inesperado com github_pat_trimmed_secret"),
+    );
+    await testBtn.click();
+    expect(resultBox.hasClass("is-error")).toBe(true);
+    expect(resultBox.textContent).toContain("[REDACTED]");
+    expect(resultBox.textContent).not.toContain("github_pat_trimmed_secret");
+  });
 });

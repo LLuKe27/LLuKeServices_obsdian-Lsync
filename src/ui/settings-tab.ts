@@ -126,7 +126,7 @@ export class ManualGitHubSyncSettingTab extends PluginSettingTab {
           this.renderDiagnosticResult(resultBox, result);
         } catch (err) {
           const rawMessage = err instanceof Error ? err.message : String(err);
-          const safeMessage = sanitizeErrorMessage(rawMessage, this.plugin.settings.githubToken);
+          const safeMessage = this.sanitizeWithToken(rawMessage);
           this.renderDiagnosticError(resultBox, safeMessage);
         } finally {
           button.setDisabled(false);
@@ -136,32 +136,49 @@ export class ManualGitHubSyncSettingTab extends PluginSettingTab {
     });
   }
 
+  private sanitizeWithToken(message: string): string {
+    const rawToken = this.plugin.settings.githubToken;
+    let sanitized = rawToken ? sanitizeErrorMessage(message, rawToken) : message;
+    const trimmedToken = rawToken.trim();
+    if (trimmedToken.length > 0 && trimmedToken !== rawToken) {
+      sanitized = sanitizeErrorMessage(sanitized, trimmedToken);
+    }
+    return sanitized;
+  }
+
   private renderDiagnosticResult(resultBox: HTMLElement, result: ConnectionTestResult): void {
     resultBox.empty();
     resultBox.toggleClass("is-ok", result.ok);
     resultBox.toggleClass("is-error", !result.ok);
 
-    const safeMessage = sanitizeErrorMessage(result.message, this.plugin.settings.githubToken);
+    const safeMessage = this.sanitizeWithToken(result.message);
     resultBox.createEl("div", { text: safeMessage });
+
+    if (result.status <= 0) {
+      return;
+    }
 
     const details = resultBox.createEl("ul");
     details.createEl("li", {
-      text: `Repositório: ${result.repoFullName} (HTTP ${result.status})`,
+      text: `Repositório: ${this.sanitizeWithToken(result.repoFullName)} (HTTP ${result.status})`,
     });
-    details.createEl("li", {
-      text: `Permissão de escrita (Push): ${result.canPush ? "Sim (Contents: Read and write)" : "Não (somente leitura ou sem acesso)"}`,
-    });
-    details.createEl("li", {
-      text: result.isEmptyRepo
-        ? "Branch: Repositório vazio (pronto para Push inicial)"
-        : result.branchExists
-          ? "Branch: Encontrada"
-          : "Branch: Ainda não existe remotamente",
-    });
-    if (result.headCommitSha) {
+
+    if (result.status === 200) {
       details.createEl("li", {
-        text: `Commit HEAD: ${result.headCommitSha.slice(0, 7)}`,
+        text: `Permissão de escrita (Push): ${result.canPush ? "Sim (Contents: Read and write)" : "Não (somente leitura ou sem acesso)"}`,
       });
+      details.createEl("li", {
+        text: result.isEmptyRepo
+          ? "Branch: Repositório vazio (pronto para Push inicial)"
+          : result.branchExists
+            ? "Branch: Encontrada"
+            : "Branch: Ainda não existe remotamente",
+      });
+      if (result.headCommitSha) {
+        details.createEl("li", {
+          text: `Commit HEAD: ${result.headCommitSha.slice(0, 7)}`,
+        });
+      }
     }
   }
 
