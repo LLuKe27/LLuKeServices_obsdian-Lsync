@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { App } from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConflictResolutionChoice } from "../../src/types";
@@ -122,5 +123,12 @@ describe("ConflictResolutionModal", () => {
     findButtonByText(asMockEl(opened.contentEl), "Sobrescrever com Remoto").click();
 
     await expect(promise).resolves.toBe("use-remote");
+  });
+
+  it("defines mobile responsive conflict layout and wrapping buttons in styles.css", () => {
+    const css = readFileSync("styles.css", "utf8");
+    expect(css).toMatch(/\.manual-github-vault-sync-conflict-buttons\s*\{[^}]*flex-wrap:\s*wrap/s);
+    expect(css).toMatch(/@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*\.manual-github-vault-sync-conflict-columns\s*\{[^}]*flex-direction:\s*column/s);
+    expect(css).toMatch(/@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*\.manual-github-vault-sync-conflict-buttons\s+button\s*\{[^}]*width:\s*100%/s);
   });
 });

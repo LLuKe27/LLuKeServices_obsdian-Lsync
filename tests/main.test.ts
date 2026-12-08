@@ -821,4 +821,93 @@ describe("ManualGitHubVaultSyncPlugin", () => {
     expect(resultBox.textContent).toContain("[REDACTED]");
     expect(resultBox.textContent).not.toContain("github_pat_trimmed_secret");
   });
+
+  it("does not redact whitespace when githubToken is whitespace-only in UI and status notices", async () => {
+    const { app } = createMockApp();
+    const plugin = new ManualGitHubVaultSyncPlugin(app, createManifest());
+    (plugin as unknown as MockPlugin).__data = {
+      repoOwner: "octocat",
+      repoName: "obsidian-vault",
+      branch: "main",
+      githubToken: "   ",
+      includeConfigDir: false,
+      excludePatterns: [],
+    };
+    await plugin.onload();
+
+    const engine = (plugin as unknown as {
+      engine: {
+        pull: (cfg: unknown, opts: unknown) => Promise<unknown>;
+      };
+    }).engine;
+
+    vi.spyOn(engine, "pull").mockRejectedValueOnce(new Error("Erro com   espacos"));
+    await plugin.runPull();
+    expect(__notices).toContain(`${PLUGIN_NAME}: Erro com   espacos`);
+    expect(__notices.join("\n")).not.toContain("[REDACTED]");
+    expect((plugin as unknown as MockPlugin).__statusBarItems[0].getAttribute("aria-label")).not.toContain(
+      "[REDACTED]",
+    );
+
+    const tab = (plugin as unknown as MockPlugin).__settingTabs[0] as unknown as ManualGitHubSyncSettingTab;
+    vi.spyOn(plugin, "testConnection").mockRejectedValueOnce(
+      new Error("Falha   sem token real"),
+    );
+    tab.display();
+    const testBtn = Setting.__instances
+      .flatMap((s) => s.buttonComponents)
+      .find((b) => b.buttonEl.textContent === "Testar Conexão & Permissões")!;
+    await testBtn.click();
+
+    const resultBox = (tab.containerEl as unknown as MockElement).find(
+      ".manual-github-vault-sync-connection-result",
+    )!;
+    expect(resultBox.textContent).toBe("Falha   sem token real");
+    expect(resultBox.textContent).not.toContain("[REDACTED]");
+  });
+
+  it("deduplicates skippedUnsafe paths when notifying push result", async () => {
+    const { app } = createMockApp();
+    const plugin = new ManualGitHubVaultSyncPlugin(app, createManifest());
+    (plugin as unknown as MockPlugin).__data = {
+      repoOwner: "octocat",
+      repoName: "obsidian-vault",
+      branch: "main",
+      githubToken: "github_pat_push_unsafe",
+      includeConfigDir: false,
+      excludePatterns: [],
+    };
+    await plugin.onload();
+
+    const engine = (plugin as unknown as {
+      engine: {
+        push: (cfg: unknown, opts: unknown) => Promise<unknown>;
+      };
+    }).engine;
+
+    vi.spyOn(engine, "push").mockResolvedValueOnce({
+      status: "pushed",
+      commitSha: "abc1234",
+      uploaded: 1,
+      deleted: 0,
+      bootstrappedEmptyRepo: false,
+      skippedUnsafe: [
+        {
+          path: "bad:Cafe\u0301.md",
+          kind: "windows-invalid",
+          detail: 'illegal character in "bad:Cafe\u0301.md"',
+        },
+        {
+          path: "bad:Cafe\u0301.md",
+          kind: "non-nfc",
+          detail: "filename is not NFC-normalised",
+        },
+      ],
+    });
+
+    await plugin.runPush();
+
+    expect(__notices).toContain("1 arquivo(s) ignorado(s) por segurança de caminho.");
+    expect(__notices.some((n) => n.includes("2 arquivo(s)"))).toBe(false);
+  });
 });

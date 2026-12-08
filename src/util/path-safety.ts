@@ -11,12 +11,17 @@ export interface UnsafePath {
   detail: string;
 }
 
-const WINDOWS_INVALID_CHARS = /[<>:"|?*]/;
+const WINDOWS_INVALID_CHARS = /[<>:"\\|?*]/;
 const RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 function windowsInvalidReason(path: string): string | null {
+  if (!path || path.startsWith("/") || path.endsWith("/") || path.includes("//")) {
+    return "invalid path segment";
+  }
   for (const segment of path.split("/")) {
-    if (segment === "") continue;
+    if (segment === "" || segment === "." || segment === "..") {
+      return "invalid path segment";
+    }
     if (WINDOWS_INVALID_CHARS.test(segment)) {
       return `illegal character in "${segment}"`;
     }

@@ -5,7 +5,7 @@ import type { ConnectionTestResult } from "../types";
 import {
   formatExcludePatternsInput,
   parseExcludePatternsInput,
-  sanitizeErrorMessage,
+  sanitizeMessageWithToken,
 } from "../util/security";
 
 /**
@@ -137,13 +137,7 @@ export class ManualGitHubSyncSettingTab extends PluginSettingTab {
   }
 
   private sanitizeWithToken(message: string): string {
-    const rawToken = this.plugin.settings.githubToken;
-    let sanitized = rawToken ? sanitizeErrorMessage(message, rawToken) : message;
-    const trimmedToken = rawToken.trim();
-    if (trimmedToken.length > 0 && trimmedToken !== rawToken) {
-      sanitized = sanitizeErrorMessage(sanitized, trimmedToken);
-    }
-    return sanitized;
+    return sanitizeMessageWithToken(message, this.plugin.settings.githubToken);
   }
 
   private renderDiagnosticResult(resultBox: HTMLElement, result: ConnectionTestResult): void {

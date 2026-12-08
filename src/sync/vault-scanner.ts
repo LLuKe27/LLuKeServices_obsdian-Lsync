@@ -1,7 +1,6 @@
 import type { LocalFileSnapshot, SyncState, VaultFileMeta, VaultPort } from "../types";
-import { isExcluded } from "../util/exclude";
 import { findUnsafePaths, type UnsafePath } from "../util/path-safety";
-import { buildEffectiveExcludePatterns } from "../util/security";
+import { buildEffectiveExcludePatterns, isPathExcluded } from "../util/security";
 import { sha256Hex } from "./hash";
 
 export interface ScanVaultOptions {
@@ -45,15 +44,16 @@ export async function scanVaultFiles(
     }
   }
 
+  const configDir = vault.getConfigDir();
   const effectivePatterns = buildEffectiveExcludePatterns(
-    vault.getConfigDir(),
+    configDir,
     opts.includeConfigDir,
     opts.excludePatterns,
   );
 
   const eligibleMetas: VaultFileMeta[] = [];
   for (const meta of byPath.values()) {
-    if (!isExcluded(meta.path, effectivePatterns)) {
+    if (!isPathExcluded(meta.path, configDir, effectivePatterns)) {
       eligibleMetas.push(meta);
     }
   }

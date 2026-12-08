@@ -233,6 +233,77 @@ describe("SyncEngine", () => {
         },
       ]);
     });
+
+    it("does not list newly excluded files or unsafe collisions in deleted", async () => {
+      const vault = new MemoryVault({
+        initialFiles: {
+          ".obsidian/app.json": '{"theme":"dark"}',
+          "Privado/nota.md": "segredo",
+          "Note.md": "synced",
+          "note.md": "colliding",
+          "Notas/normal.md": "ok",
+        },
+      });
+      const github = new FakeGitHub();
+
+      const normalMeta = vault.listVaultFiles().find((f) => f.path === "Notas/normal.md")!;
+      const noteMeta = vault.listVaultFiles().find((f) => f.path === "Note.md")!;
+      const privadoMeta = vault.listVaultFiles().find((f) => f.path === "Privado/nota.md")!;
+      const configMeta = (await vault.listConfigFiles()).find(
+        (f) => f.path === ".obsidian/app.json",
+      )!;
+
+      const stateStore = new StateStore(vault);
+      await stateStore.save({
+        lastSyncedCommitSha: "commit-1",
+        lastSyncTimestamp: "2026-12-07T00:00:00.000Z",
+        files: {
+          ".obsidian/app.json": {
+            sha256: await sha256Hex(encodeUtf8('{"theme":"dark"}')),
+            gitBlobSha: await gitBlobSha1(encodeUtf8('{"theme":"dark"}')),
+            mtime: configMeta.mtime,
+            size: configMeta.size,
+          },
+          "Privado/nota.md": {
+            sha256: await sha256Hex(encodeUtf8("segredo")),
+            gitBlobSha: await gitBlobSha1(encodeUtf8("segredo")),
+            mtime: privadoMeta.mtime,
+            size: privadoMeta.size,
+          },
+          "Note.md": {
+            sha256: await sha256Hex(encodeUtf8("synced")),
+            gitBlobSha: await gitBlobSha1(encodeUtf8("synced")),
+            mtime: noteMeta.mtime,
+            size: noteMeta.size,
+          },
+          "Notas/normal.md": {
+            sha256: await sha256Hex(encodeUtf8("ok")),
+            gitBlobSha: await gitBlobSha1(encodeUtf8("ok")),
+            mtime: normalMeta.mtime,
+            size: normalMeta.size,
+          },
+        },
+      });
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const summary = await engine.getLocalStatus({
+        includeConfigDir: false,
+        excludePatterns: ["Privado/*"],
+      });
+
+      expect(summary.deleted).toEqual([]);
+      expect(summary.created).toEqual([]);
+      expect(summary.modified).toEqual([]);
+      expect(summary.unchangedCount).toBe(1);
+      expect(summary.skippedUnsafe.map((u) => u.path)).toEqual(["Note.md", "note.md"]);
+    });
   });
 
   describe("pull", () => {
@@ -995,6 +1066,187 @@ describe("SyncEngine", () => {
       expect(state.files["Note.md"]).toBeUndefined();
       expect(state.files["Clean.md"]?.gitBlobSha).toBe(c1.blobShas["Clean.md"]);
     });
+
+    it("skips remote-created note.md with case-collision warning and preserves local-created Note.md", async () => {
+      const vault = new MemoryVault({
+        initialFiles: {
+          "Note.md": "local brand new note",
+        },
+      });
+      const github = new FakeGitHub();
+      await github.seedCommit("main", {
+        "note.md": "remote lowercase note",
+        "Other.md": "safe remote note",
+      });
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const result = await engine.pull(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+
+      expect(result.status).toBe("pulled");
+      expect(result.downloaded).toBe(1);
+      expect(result.skippedUnsafe).toEqual([
+        expect.objectContaining({ path: "note.md", kind: "case-collision" }),
+      ]);
+      expect(result.warnings.some((w) => w.includes("note.md"))).toBe(true);
+      expect(vault.getText("Note.md")).toBe("local brand new note");
+      expect(vault.hasFile("note.md")).toBe(false);
+      expect(vault.getText("Other.md")).toBe("safe remote note");
+      expect(github.callCounts.getBlob).toBe(1);
+    });
+
+    it("skips remote-created note.md with case-collision warning when Note.md is modified locally and deleted remotely", async () => {
+      const vault = new MemoryVault({
+        initialFiles: {
+          "Note.md": "locally edited content",
+        },
+      });
+      const github = new FakeGitHub();
+      const c1 = await github.seedCommit("main", {
+        "Note.md": "base content",
+      });
+
+      const stateStore = new StateStore(vault);
+      await stateStore.save({
+        lastSyncedCommitSha: c1.commitSha,
+        lastSyncTimestamp: "2026-12-07T00:00:00.000Z",
+        files: {
+          "Note.md": {
+            sha256: await sha256Hex(encodeUtf8("base content")),
+            gitBlobSha: c1.blobShas["Note.md"],
+            mtime: 1,
+            size: 12,
+          },
+        },
+      });
+
+      await github.seedCommit("main", {
+        "note.md": "remote colliding replacement",
+      });
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const result = await engine.pull(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+
+      expect(result.downloaded).toBe(0);
+      expect(result.skippedUnsafe).toEqual([
+        expect.objectContaining({ path: "note.md", kind: "case-collision" }),
+      ]);
+      expect(result.warnings.some((w) => w.includes("note.md"))).toBe(true);
+      expect(vault.getText("Note.md")).toBe("locally edited content");
+      expect(vault.hasFile("note.md")).toBe(false);
+      expect(github.callCounts.getBlob).toBe(0);
+    });
+
+    it("skips remote-modified note.md conflict with case-collision when local renamed note.md to Note.md", async () => {
+      const vault = new MemoryVault({
+        initialFiles: {
+          "Note.md": "renamed locally",
+        },
+      });
+      const github = new FakeGitHub();
+      const c1 = await github.seedCommit("main", {
+        "note.md": "base content",
+      });
+
+      const stateStore = new StateStore(vault);
+      await stateStore.save({
+        lastSyncedCommitSha: c1.commitSha,
+        lastSyncTimestamp: "2026-12-07T00:00:00.000Z",
+        files: {
+          "note.md": {
+            sha256: await sha256Hex(encodeUtf8("base content")),
+            gitBlobSha: c1.blobShas["note.md"],
+            mtime: 1,
+            size: 12,
+          },
+        },
+      });
+
+      await github.seedCommit("main", {
+        "note.md": "remote updated lowercase",
+      });
+
+      const { conflicts, calls } = makeConflictResolver(
+        async (): Promise<ConflictResolutionChoice> => "use-remote",
+      );
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const result = await engine.pull(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+
+      expect(calls).toHaveLength(0);
+      expect(result.downloaded).toBe(0);
+      expect(result.skippedUnsafe).toEqual([
+        expect.objectContaining({ path: "note.md", kind: "case-collision" }),
+      ]);
+      expect(result.warnings.some((w) => w.includes("note.md"))).toBe(true);
+      expect(vault.getText("Note.md")).toBe("renamed locally");
+      expect(vault.hasFile("note.md")).toBe(false);
+      expect(github.callCounts.getBlob).toBe(0);
+    });
+
+    it("ignores case-variant hardcoded remote paths and blocks traversal/dot segments in poisoned remote tree", async () => {
+      const vault = new MemoryVault();
+      const github = new FakeGitHub();
+      await github.seedCommit("main", {
+        "Valid.md": "clean",
+        ".OBSIDIAN/plugins/manual-github-vault-sync/data.json": '{"githubToken":"poison"}',
+        ".GIT/config": "[core]\n",
+        "../evil.md": "escape",
+        "a/./b.md": "dot",
+      });
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const result = await engine.pull(makeConfig(), {
+        includeConfigDir: true,
+        excludePatterns: [],
+      });
+
+      expect(result.downloaded).toBe(1);
+      expect(vault.getText("Valid.md")).toBe("clean");
+      expect(vault.hasFile(".OBSIDIAN/plugins/manual-github-vault-sync/data.json")).toBe(false);
+      expect(vault.hasFile(".GIT/config")).toBe(false);
+      expect(vault.hasFile("../evil.md")).toBe(false);
+      expect(vault.hasFile("a/./b.md")).toBe(false);
+      expect(result.skippedUnsafe).toEqual([
+        { path: "../evil.md", kind: "windows-invalid", detail: "invalid path segment" },
+        { path: "a/./b.md", kind: "windows-invalid", detail: "invalid path segment" },
+      ]);
+      expect(github.callCounts.getBlob).toBe(1);
+    });
   });
 
   describe("push", () => {
@@ -1390,6 +1642,152 @@ describe("SyncEngine", () => {
 
       const updatedState = (await stateStore.load()).state;
       expect(updatedState.files["Note.md"]).toEqual(noteStateEntry);
+    });
+
+    it("returns no-changes without sending sha: null when includeConfigDir toggles true -> false, and prunes state on next real push", async () => {
+      const vault = new MemoryVault({
+        initialFiles: {
+          ".obsidian/app.json": '{"theme":"obsidian"}',
+          "Notas/a.md": "v1",
+        },
+      });
+      const github = new FakeGitHub();
+      const c1 = await github.seedCommit("main", {
+        ".obsidian/app.json": '{"theme":"obsidian"}',
+        "Notas/a.md": "v1",
+      });
+
+      const configMeta = (await vault.listConfigFiles()).find(
+        (f) => f.path === ".obsidian/app.json",
+      )!;
+      const noteMeta = vault.listVaultFiles().find((f) => f.path === "Notas/a.md")!;
+      const stateStore = new StateStore(vault);
+      const initialState: SyncState = {
+        lastSyncedCommitSha: c1.commitSha,
+        lastSyncTimestamp: "2026-12-07T00:00:00.000Z",
+        files: {
+          ".obsidian/app.json": {
+            sha256: await sha256Hex(encodeUtf8('{"theme":"obsidian"}')),
+            gitBlobSha: c1.blobShas[".obsidian/app.json"],
+            mtime: configMeta.mtime,
+            size: configMeta.size,
+          },
+          "Notas/a.md": {
+            sha256: await sha256Hex(encodeUtf8("v1")),
+            gitBlobSha: c1.blobShas["Notas/a.md"],
+            mtime: noteMeta.mtime,
+            size: noteMeta.size,
+          },
+        },
+      };
+      await stateStore.save(initialState);
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      const status = await engine.getLocalStatus({
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+      expect(status.deleted).toEqual([]);
+
+      const noChangesPush = await engine.push(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+      expect(noChangesPush.status).toBe("no-changes");
+      expect(github.callCounts.createTree).toBe(0);
+      expect(github.callCounts.createCommit).toBe(0);
+
+      // Once a real push occurs, .obsidian/app.json must still NOT be deleted remotely,
+      // and sync-state.json prunes the newly excluded entry.
+      vault.setFile("Notas/a.md", "v2");
+      const realPush = await engine.push(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: [],
+      });
+      expect(realPush.status).toBe("pushed");
+      expect(realPush.uploaded).toBe(1);
+      expect(realPush.deleted).toBe(0);
+      expect(github.createdTreeEntries[0].entries.some((e) => e.sha === null)).toBe(false);
+      expect(github.getHeadFiles("main").has(".obsidian/app.json")).toBe(true);
+
+      const updatedState = (await stateStore.load()).state;
+      expect(updatedState.files[".obsidian/app.json"]).toBeUndefined();
+      expect(updatedState.files["Notas/a.md"]?.sha256).toBe(await sha256Hex(encodeUtf8("v2")));
+    });
+
+    it("does not delete Privado/nota.md remotely or list it in deleted when Privado/* is added to excludePatterns", async () => {
+      const vault = new MemoryVault({
+        initialFiles: {
+          "Privado/nota.md": "segredo",
+          "Notas/a.md": "v1",
+        },
+      });
+      const github = new FakeGitHub();
+      const c1 = await github.seedCommit("main", {
+        "Privado/nota.md": "segredo",
+        "Notas/a.md": "v1",
+      });
+
+      const privadoMeta = vault.listVaultFiles().find((f) => f.path === "Privado/nota.md")!;
+      const noteMeta = vault.listVaultFiles().find((f) => f.path === "Notas/a.md")!;
+      const stateStore = new StateStore(vault);
+      await stateStore.save({
+        lastSyncedCommitSha: c1.commitSha,
+        lastSyncTimestamp: "2026-12-07T00:00:00.000Z",
+        files: {
+          "Privado/nota.md": {
+            sha256: await sha256Hex(encodeUtf8("segredo")),
+            gitBlobSha: c1.blobShas["Privado/nota.md"],
+            mtime: privadoMeta.mtime,
+            size: privadoMeta.size,
+          },
+          "Notas/a.md": {
+            sha256: await sha256Hex(encodeUtf8("v1")),
+            gitBlobSha: c1.blobShas["Notas/a.md"],
+            mtime: noteMeta.mtime,
+            size: noteMeta.size,
+          },
+        },
+      });
+
+      const { conflicts } = makeConflictResolver();
+      const engine = new SyncEngine({
+        vault,
+        github,
+        conflicts,
+        platform: makePlatform(),
+      });
+
+      vault.setFile("Notas/a.md", "v2");
+
+      const status = await engine.getLocalStatus({
+        includeConfigDir: false,
+        excludePatterns: ["Privado/*"],
+      });
+      expect(status.deleted).toEqual([]);
+      expect(status.modified).toEqual(["Notas/a.md"]);
+
+      const pushResult = await engine.push(makeConfig(), {
+        includeConfigDir: false,
+        excludePatterns: ["Privado/*"],
+      });
+      expect(pushResult.status).toBe("pushed");
+      expect(pushResult.uploaded).toBe(1);
+      expect(pushResult.deleted).toBe(0);
+      expect(github.createdTreeEntries[0].entries).toHaveLength(1);
+      expect(github.createdTreeEntries[0].entries[0].path).toBe("Notas/a.md");
+      expect(github.getHeadFiles("main").has("Privado/nota.md")).toBe(true);
+
+      const updatedState = (await stateStore.load()).state;
+      expect(updatedState.files["Privado/nota.md"]).toBeUndefined();
+      expect(updatedState.files["Notas/a.md"]?.sha256).toBe(await sha256Hex(encodeUtf8("v2")));
     });
   });
 });

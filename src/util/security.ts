@@ -1,5 +1,5 @@
 import { CORRUPT_STATE_FILE_NAME, PLUGIN_ID, STATE_FILE_NAME } from "../constants";
-import { defaultExcludePatterns } from "./exclude";
+import { defaultExcludePatterns, isExcluded } from "./exclude";
 
 function normalizeConfigDir(configDir: string): string {
   const trimmed = configDir.trim().replace(/^\/+|\/+$/g, "");
@@ -10,7 +10,7 @@ function normalizeConfigDir(configDir: string): string {
  * Replaces raw and URL-encoded occurrences of the secret token with `[REDACTED]`.
  */
 export function sanitizeErrorMessage(message: string, token: string): string {
-  if (!token) {
+  if (!token || !token.trim()) {
     return message;
   }
 
@@ -18,6 +18,21 @@ export function sanitizeErrorMessage(message: string, token: string): string {
   let result = encoded !== token ? message.split(encoded).join("[REDACTED]") : message;
   result = result.split(token).join("[REDACTED]");
   return result;
+}
+
+/**
+ * Redacts both raw and trimmed forms of `rawToken` when the token contains non-whitespace characters.
+ */
+export function sanitizeMessageWithToken(message: string, rawToken: string): string {
+  const trimmedToken = rawToken.trim();
+  if (!trimmedToken) {
+    return message;
+  }
+  let sanitized = sanitizeErrorMessage(message, rawToken);
+  if (trimmedToken !== rawToken) {
+    sanitized = sanitizeErrorMessage(sanitized, trimmedToken);
+  }
+  return sanitized;
 }
 
 /**
@@ -32,6 +47,27 @@ export function getHardcodedIgnoredPaths(configDir: string): string[] {
     ".git",
     ".git/*",
   ];
+}
+
+/**
+ * Case-insensitive check for hardcoded security exclusions (plugin data, sync state, and `.git`).
+ */
+export function isHardcodedIgnoredPath(path: string, configDir: string): boolean {
+  const loweredHardcoded = getHardcodedIgnoredPaths(configDir).map((pattern) =>
+    pattern.toLowerCase(),
+  );
+  return isExcluded(path.toLowerCase(), loweredHardcoded);
+}
+
+/**
+ * Returns true when `path` matches either `effectivePatterns` or case-insensitive hardcoded exclusions.
+ */
+export function isPathExcluded(
+  path: string,
+  configDir: string,
+  effectivePatterns: string[],
+): boolean {
+  return isExcluded(path, effectivePatterns) || isHardcodedIgnoredPath(path, configDir);
 }
 
 /**

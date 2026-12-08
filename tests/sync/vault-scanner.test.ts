@@ -216,4 +216,38 @@ describe("scanVaultFiles", () => {
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     );
   });
+
+  it("blocks case-variant hardcoded paths (.OBSIDIAN/.../data.json and .GIT/config) even when includeConfigDir=true", async () => {
+    const { vault, readBinaryCalls } = createFakeVault({
+      configDir: ".obsidian",
+      vaultFiles: [
+        { path: "Notas/Ok.md", mtime: 100, size: 2, bytes: encodeUtf8("ok") },
+        { path: ".GIT/config", mtime: 100, size: 6, bytes: encodeUtf8("[core]") },
+      ],
+      configFiles: [
+        {
+          path: ".OBSIDIAN/plugins/manual-github-vault-sync/data.json",
+          mtime: 100,
+          size: 10,
+          bytes: encodeUtf8('{"a":1}'),
+        },
+        {
+          path: ".obsidian/app.json",
+          mtime: 100,
+          size: 2,
+          bytes: encodeUtf8("{}"),
+        },
+      ],
+    });
+
+    const result = await scanVaultFiles(vault, {
+      includeConfigDir: true,
+      excludePatterns: [],
+    });
+
+    expect(Array.from(result.files.keys())).toEqual([".obsidian/app.json", "Notas/Ok.md"]);
+    expect(result.skippedUnsafe).toEqual([]);
+    expect(readBinaryCalls).not.toContain(".OBSIDIAN/plugins/manual-github-vault-sync/data.json");
+    expect(readBinaryCalls).not.toContain(".GIT/config");
+  });
 });

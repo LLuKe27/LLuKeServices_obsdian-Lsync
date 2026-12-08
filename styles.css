@@ -67,8 +67,17 @@
 }
 .manual-github-vault-sync-conflict-buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   justify-content: flex-end;
+}
+@media (max-width: 640px) {
+  .manual-github-vault-sync-conflict-columns {
+    flex-direction: column;
+  }
+  .manual-github-vault-sync-conflict-buttons button {
+    width: 100%;
+  }
 }
 .manual-github-vault-sync-conflict-label {
   font-weight: var(--font-semibold);

@@ -16,6 +16,10 @@ export function assertAllowedUrl(url: string): URL {
     throw new Error(`Blocked request to disallowed origin: ${parsed.origin} (expected ${GITHUB_API_BASE})`);
   }
 
+  if (parsed.username || parsed.password) {
+    throw new Error("Blocked request URL containing embedded credentials.");
+  }
+
   return parsed;
 }
 

@@ -60,4 +60,32 @@ describe("http origin guard", () => {
 
     expect(spy).not.toHaveBeenCalled();
   });
+
+  it("rejects https://api.github.com URLs containing embedded userinfo credentials", async () => {
+    const spy = vi.fn(async () => {
+      throw new Error("requestUrl must not be called with embedded credentials");
+    });
+    __setRequestUrlHandler(spy);
+
+    const credentialUrls = [
+      "https://user:super_secret_pass@api.github.com/repos/owner/vault",
+      "https://github_pat_secret@api.github.com/repos/owner/vault",
+      "https://:super_secret_pass@api.github.com/repos/owner/vault",
+    ];
+
+    for (const url of credentialUrls) {
+      let thrown: Error | undefined;
+      try {
+        assertAllowedUrl(url);
+      } catch (err) {
+        thrown = err as Error;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect(thrown?.message).not.toContain("super_secret_pass");
+      expect(thrown?.message).not.toContain("github_pat_secret");
+      await expect(httpRequest({ url })).rejects.toThrow();
+    }
+
+    expect(spy).not.toHaveBeenCalled();
+  });
 });

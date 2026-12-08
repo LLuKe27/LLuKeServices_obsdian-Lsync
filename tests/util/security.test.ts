@@ -4,6 +4,7 @@ import {
   buildEffectiveExcludePatterns,
   formatExcludePatternsInput,
   getHardcodedIgnoredPaths,
+  isHardcodedIgnoredPath,
   parseExcludePatternsInput,
   sanitizeErrorMessage,
 } from "../../src/util/security";
@@ -71,5 +72,41 @@ describe("security & exclusion utilities", () => {
     expect(formatExcludePatternsInput([" .obsidian/workspace.json ", "", " .trash/* "])).toBe(
       ".obsidian/workspace.json, .trash/*",
     );
+  });
+
+  it("treats whitespace-only tokens as empty in sanitizeErrorMessage", () => {
+    expect(sanitizeErrorMessage("Auth failed   with spaces", "   ")).toBe(
+      "Auth failed   with spaces",
+    );
+  });
+
+  it("blocks case-variant hardcoded secret and git paths regardless of casing", () => {
+    expect(
+      isHardcodedIgnoredPath(".OBSIDIAN/plugins/manual-github-vault-sync/data.json", ".obsidian"),
+    ).toBe(true);
+    expect(
+      isHardcodedIgnoredPath(
+        ".Obsidian/Plugins/manual-github-vault-sync/Sync-State.json",
+        ".obsidian",
+      ),
+    ).toBe(true);
+    expect(
+      isHardcodedIgnoredPath(
+        ".OBSIDIAN/plugins/manual-github-vault-sync/SYNC-STATE.CORRUPT.JSON",
+        ".obsidian",
+      ),
+    ).toBe(true);
+    expect(isHardcodedIgnoredPath(".GIT", ".obsidian")).toBe(true);
+    expect(isHardcodedIgnoredPath(".GIT/config", ".obsidian")).toBe(true);
+    expect(isHardcodedIgnoredPath(".Git/objects/ab/cdef", ".obsidian")).toBe(true);
+    expect(
+      isHardcodedIgnoredPath(
+        ".Obsidian-Dev/plugins/manual-github-vault-sync/data.json",
+        ".obsidian-dev",
+      ),
+    ).toBe(true);
+
+    expect(isHardcodedIgnoredPath(".OBSIDIAN/app.json", ".obsidian")).toBe(false);
+    expect(isHardcodedIgnoredPath("notes/daily.md", ".obsidian")).toBe(false);
   });
 });

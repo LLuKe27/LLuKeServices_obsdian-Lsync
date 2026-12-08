@@ -13,13 +13,17 @@ import type {
   PlatformPort,
   PullResult,
   PushResult,
+  SyncState,
   SyncStatus,
   VaultFileMeta,
   VaultPort,
 } from "../types";
-import { isExcluded } from "../util/exclude";
 import { findUnsafePaths, type UnsafePath } from "../util/path-safety";
-import { buildEffectiveExcludePatterns, sanitizeErrorMessage } from "../util/security";
+import {
+  buildEffectiveExcludePatterns,
+  isPathExcluded,
+  sanitizeMessageWithToken,
+} from "../util/security";
 import { buildConflictRemotePath } from "./conflict-path";
 import { computeLocalStatus, computeThreeWayDiff } from "./diff";
 import { arrayBufferToBase64, decodeUtf8, isLikelyTextFile, sha256Hex } from "./hash";
@@ -95,29 +99,13 @@ function validateConfigOrEmitError(
   }
 }
 
-function sanitizeMessageWithBothTokens(
-  message: string,
-  rawToken: string,
-  trimmedToken: string,
-): string {
-  if (!trimmedToken) {
-    return message;
-  }
-  let result = sanitizeErrorMessage(message, rawToken);
-  if (trimmedToken !== rawToken) {
-    result = sanitizeErrorMessage(result, trimmedToken);
-  }
-  return result;
-}
-
 function sanitizeSyncError(err: unknown, rawToken: string): Error {
-  const trimmedToken = rawToken.trim();
   if (err instanceof GitHubApiError) {
-    const sanitized = sanitizeMessageWithBothTokens(err.message, rawToken, trimmedToken);
+    const sanitized = sanitizeMessageWithToken(err.message, rawToken);
     return sanitized === err.message ? err : new GitHubApiError(sanitized, err.status, err.code);
   }
   const rawMessage = err instanceof Error ? err.message : String(err);
-  const sanitized = sanitizeMessageWithBothTokens(rawMessage, rawToken, trimmedToken);
+  const sanitized = sanitizeMessageWithToken(rawMessage, rawToken);
   if (err instanceof Error && sanitized === rawMessage) {
     return err;
   }
@@ -199,11 +187,12 @@ async function runWithConcurrency<T, R>(
 
 function filterRemoteTree(
   remoteFiles: Map<string, string>,
+  configDir: string,
   effectivePatterns: string[],
 ): { filteredRemoteFiles: Map<string, string>; remoteUnsafe: UnsafePath[] } {
   const eligiblePaths: string[] = [];
   for (const path of remoteFiles.keys()) {
-    if (!isExcluded(path, effectivePatterns)) {
+    if (!isPathExcluded(path, configDir, effectivePatterns)) {
       eligiblePaths.push(path);
     }
   }
@@ -222,6 +211,59 @@ function filterRemoteTree(
   }
 
   return { filteredRemoteFiles, remoteUnsafe };
+}
+
+function detectCrossSideCaseCollisions(
+  diffEntries: DiffEntry[],
+  localFiles: Map<string, LocalFileSnapshot>,
+  unsafePathSet: Set<string>,
+): UnsafePath[] {
+  const remoteDeletedPaths = new Set<string>();
+  for (const entry of diffEntries) {
+    if (entry.kind === "remote-deleted" && !unsafePathSet.has(entry.path)) {
+      remoteDeletedPaths.add(entry.path);
+    }
+  }
+
+  const survivingLocalByLower = new Map<string, Set<string>>();
+  for (const localPath of localFiles.keys()) {
+    if (remoteDeletedPaths.has(localPath)) {
+      continue;
+    }
+    const lower = localPath.toLowerCase();
+    let group = survivingLocalByLower.get(lower);
+    if (!group) {
+      group = new Set<string>();
+      survivingLocalByLower.set(lower, group);
+    }
+    group.add(localPath);
+  }
+
+  const crossSideUnsafe: UnsafePath[] = [];
+  for (const entry of diffEntries) {
+    if (
+      entry.kind !== "remote-created" &&
+      entry.kind !== "remote-modified" &&
+      !(entry.kind === "conflict" && entry.remoteBlobSha !== undefined)
+    ) {
+      continue;
+    }
+    const localMatches = survivingLocalByLower.get(entry.path.toLowerCase());
+    if (!localMatches) {
+      continue;
+    }
+    const colliding = Array.from(localMatches).filter((p) => p !== entry.path);
+    if (colliding.length > 0) {
+      unsafePathSet.add(entry.path);
+      crossSideUnsafe.push({
+        path: entry.path,
+        kind: "case-collision",
+        detail: `collides with ${colliding.join(", ")}`,
+      });
+    }
+  }
+
+  return crossSideUnsafe;
 }
 
 function mergeUnsafePaths(primary: UnsafePath[], secondary: UnsafePath[]): UnsafePath[] {
@@ -279,12 +321,37 @@ export class SyncEngine {
     excludePatterns: string[];
   }): Promise<LocalStatusSummary> {
     const { state } = await this.stateStore.load();
-    const { files, skippedUnsafe } = await scanVaultFiles(this.vault, {
+    const { status } = await this.scanLocalWithStatus(state, opts);
+    return status;
+  }
+
+  private async scanLocalWithStatus(
+    state: SyncState,
+    opts: { includeConfigDir: boolean; excludePatterns: string[] },
+  ): Promise<{
+    configDir: string;
+    effectivePatterns: string[];
+    localFiles: Map<string, LocalFileSnapshot>;
+    status: LocalStatusSummary;
+    unsafePathSet: Set<string>;
+  }> {
+    const configDir = this.vault.getConfigDir();
+    const effectivePatterns = buildEffectiveExcludePatterns(
+      configDir,
+      opts.includeConfigDir,
+      opts.excludePatterns,
+    );
+    const { files: localFiles, skippedUnsafe } = await scanVaultFiles(this.vault, {
       includeConfigDir: opts.includeConfigDir,
       excludePatterns: opts.excludePatterns,
       previousState: state,
     });
-    return computeLocalStatus(files, state, skippedUnsafe);
+    const status = computeLocalStatus(localFiles, state, skippedUnsafe);
+    const unsafePathSet = new Set(skippedUnsafe.map((item) => item.path));
+    status.deleted = status.deleted.filter(
+      (path) => !isPathExcluded(path, configDir, effectivePatterns) && !unsafePathSet.has(path),
+    );
+    return { configDir, effectivePatterns, localFiles, status, unsafePathSet };
   }
 
   async pull(config: GitHubConfig, opts: SyncEngineOptions): Promise<PullResult> {
@@ -338,12 +405,17 @@ export class SyncEngine {
         );
       }
 
+      const configDir = this.vault.getConfigDir();
       const effectivePatterns = buildEffectiveExcludePatterns(
-        this.vault.getConfigDir(),
+        configDir,
         opts.includeConfigDir,
         opts.excludePatterns,
       );
-      const { filteredRemoteFiles, remoteUnsafe } = filterRemoteTree(tree.files, effectivePatterns);
+      const { filteredRemoteFiles, remoteUnsafe } = filterRemoteTree(
+        tree.files,
+        configDir,
+        effectivePatterns,
+      );
       const localScan = await scanVaultFiles(this.vault, {
         includeConfigDir: opts.includeConfigDir,
         excludePatterns: opts.excludePatterns,
@@ -358,6 +430,12 @@ export class SyncEngine {
         filteredRemoteFiles,
         (path) => this.vault.readBinary(path),
       );
+      const crossSideUnsafe = detectCrossSideCaseCollisions(
+        diffEntries,
+        localScan.files,
+        unsafePathSet,
+      );
+      const finalSkippedUnsafe = mergeUnsafePaths(skippedUnsafe, crossSideUnsafe);
 
       // Download all required blobs into memory before touching local files or sync-state.json.
       const downloadedBlobs = await this.downloadRequiredBlobs(
@@ -397,7 +475,7 @@ export class SyncEngine {
         deleted: applied.deleted,
         conflictsResolved: applied.conflictsResolved,
         conflictCopiesCreated: applied.conflictCopiesCreated,
-        skippedUnsafe,
+        skippedUnsafe: finalSkippedUnsafe,
         warnings,
       };
     } catch (err) {
@@ -425,14 +503,9 @@ export class SyncEngine {
         );
       }
 
-      const { files: localFiles, skippedUnsafe } = await scanVaultFiles(this.vault, {
-        includeConfigDir: opts.includeConfigDir,
-        excludePatterns: opts.excludePatterns,
-        previousState: state,
-      });
-      const status = computeLocalStatus(localFiles, state, skippedUnsafe);
-      const unsafePathSet = new Set(skippedUnsafe.map((item) => item.path));
-      const deleted = status.deleted.filter((path) => !unsafePathSet.has(path));
+      const { configDir, effectivePatterns, localFiles, status, unsafePathSet } =
+        await this.scanLocalWithStatus(state, opts);
+      const { skippedUnsafe, deleted } = status;
 
       if (
         status.created.length === 0 &&
@@ -482,6 +555,14 @@ export class SyncEngine {
       }
 
       const nextFiles = cloneFilesRecord(state.files);
+      for (const existingPath of Object.keys(nextFiles)) {
+        if (
+          isPathExcluded(existingPath, configDir, effectivePatterns) &&
+          !unsafePathSet.has(existingPath)
+        ) {
+          delete nextFiles[existingPath];
+        }
+      }
       for (const deletedPath of deleted) {
         delete nextFiles[deletedPath];
       }

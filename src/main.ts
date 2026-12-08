@@ -18,7 +18,7 @@ import { ConflictResolutionModal } from "./ui/conflict-modal";
 import { ManualGitHubSyncSettingTab } from "./ui/settings-tab";
 import { StatusBarItem } from "./ui/status-bar";
 import { LocalStatusModal } from "./ui/status-modal";
-import { sanitizeErrorMessage } from "./util/security";
+import { sanitizeMessageWithToken } from "./util/security";
 
 /**
  * VaultPort implementation backed by Obsidian's `Vault` and low-level `DataAdapter`.
@@ -376,13 +376,7 @@ export default class ManualGitHubVaultSyncPlugin extends Plugin {
   }
 
   private sanitizeWithCurrentToken(message: string): string {
-    const rawToken = this.settings.githubToken;
-    let sanitized = sanitizeErrorMessage(message, rawToken);
-    const trimmedToken = rawToken.trim();
-    if (trimmedToken && trimmedToken !== rawToken) {
-      sanitized = sanitizeErrorMessage(sanitized, trimmedToken);
-    }
-    return sanitized;
+    return sanitizeMessageWithToken(message, this.settings.githubToken);
   }
 
   private handleSyncError(err: unknown): void {
@@ -428,10 +422,9 @@ export default class ManualGitHubVaultSyncPlugin extends Plugin {
       new Notice(`Push concluído: ${result.uploaded} enviado(s), ${result.deleted} removido(s).`);
     }
 
-    if (result.skippedUnsafe.length > 0) {
-      new Notice(
-        `${result.skippedUnsafe.length} arquivo(s) ignorado(s) por segurança de caminho.`,
-      );
+    const uniqueUnsafeCount = new Set(result.skippedUnsafe.map((item) => item.path)).size;
+    if (uniqueUnsafeCount > 0) {
+      new Notice(`${uniqueUnsafeCount} arquivo(s) ignorado(s) por segurança de caminho.`);
     }
   }
 }
